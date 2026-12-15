@@ -36,43 +36,99 @@ jobs:
 
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v4
 
       - name: Report queue pickup
+        id: report_queue_pickup
         run: |
           bash .github/scripts/report.sh preparing running "Runner picked up build $BUILD_ID"
           bash .github/scripts/report.sh preparing running "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
       - name: Set up Node
+        id: set_up_node
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
 
       - name: Set up Java
+        id: set_up_java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 17
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        id: set_up_android_sdk
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
+            echo "The runner has no Android SDK directory." >&2
+            exit 1
+          fi
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "The runner has no Android SDK command-line tools." >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Accept Android SDK licences
+        id: accept_android_sdk_licences
+        run: |
+          # Ignore yes receiving SIGPIPE, not an sdkmanager failure.
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
 
       - name: Cache Gradle
+        id: cache_gradle
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('package.json') }}
           restore-keys: gradle-${{ runner.os }}-
 
       - name: Install dependencies
+        id: install_dependencies
         run: |
           bash .github/scripts/report.sh preparing running "Installing dependencies..."
           npm install --no-audit --no-fund
 
+      - name: Build the website
+        id: build_the_website
+        run: |
+          # React sites arrive as source code; an app that wraps unbuilt source opens to a blank screen.
+          if [ -f www/package.json ] && grep -q '"build"' www/package.json; then
+            bash .github/scripts/report.sh preparing running "Building the website..."
+            (cd www && npm install --no-audit --no-fund && npm run build)
+            BUILT=""
+            for d in dist build out; do
+              if [ -f "www/$d/index.html" ]; then BUILT="www/$d"; break; fi
+            done
+            if [ -z "$BUILT" ]; then
+              bash .github/scripts/report.sh failed failed "The website was built but produced no index.html"
+              exit 1
+            fi
+            mv "$BUILT" "$RUNNER_TEMP/web-build"
+            rm -rf www
+            mv "$RUNNER_TEMP/web-build" www
+          fi
+
+      - name: Check the website files
+        id: check_the_website_files
+        run: |
+          if [ ! -f www/index.html ]; then
+            bash .github/scripts/report.sh failed failed "The website has no index.html to wrap into an app."
+            exit 1
+          fi
+
       - name: Resolve brand logo
+        id: resolve_brand_logo
         run: |
           bash .github/scripts/report.sh generating running "Resolving app icon..."
           mkdir -p assets
@@ -86,20 +142,38 @@ jobs:
             bash .github/scripts/report.sh generating running "No logo available — using generated letter mark"
           fi
 
-      - name: Generate icons and splash screens
+      - name: Create the Android project
+        id: create_the_android_project
         run: |
-          bash .github/scripts/report.sh generating running "Generating adaptive, maskable, monochrome and Apple icons..."
-          npx capacitor-assets generate --android --ios || \
+          bash .github/scripts/report.sh generating running "Creating the Android project..."
+          # A folder left by an earlier build would make the Capacitor CLI refuse to create the platform.
+          rm -rf android
+          npx cap add android
+          test -f android/gradlew
+
+      - name: Generate icons and splash screens
+        id: generate_icons_and_splash_screens
+        run: |
+          bash .github/scripts/report.sh generating running "Generating app icons and splash screens..."
+          npx capacitor-assets generate --android || \
             bash .github/scripts/report.sh generating running "Asset generation fell back to defaults"
 
-      - name: Create Capacitor native projects
+      - name: Apply app name, package and signing settings
+        id: apply_app_name_package_and_signing_settings
         run: |
-          bash .github/scripts/report.sh generating running "Generating Capacitor project..."
-          npx cap add android || echo "android platform already present"
+          if [ -d native-overrides/android ]; then
+            cp -R native-overrides/android/. android/
+          fi
+          VALUES=android/app/src/main/res/values
+          # Two definitions of the same colour stop the Gradle build.
+          if grep -l 'name="ic_launcher_background"' "$VALUES"/*.xml | grep -v '/colors.xml$' | grep -q .; then
+            sed -i '/name="ic_launcher_background"/d' "$VALUES/colors.xml"
+          fi
           bash .github/scripts/report.sh generating running "npx cap sync android"
           npx cap sync android
 
       - name: Configure signing
+        id: configure_signing
         env:
           KEYSTORE_BASE64: ${{ secrets.ETERNITY_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ETERNITY_KEYSTORE_PASSWORD }}
@@ -110,18 +184,19 @@ jobs:
             bash .github/scripts/report.sh signing running "Signing key found — release will be signed"
             echo "$KEYSTORE_BASE64" | base64 -d > android/upload-keystore.jks
             {
-              echo "ETERNITY_KEYSTORE_FILE=upload-keystore.jks"
+              echo "ETERNITY_KEYSTORE_FILE=../upload-keystore.jks"
               echo "ETERNITY_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
               echo "ETERNITY_KEY_ALIAS=$KEY_ALIAS"
               echo "ETERNITY_KEY_PASSWORD=$KEY_PASSWORD"
             } >> android/gradle.properties
             echo "SIGNED=true" >> $GITHUB_ENV
           else
-            bash .github/scripts/report.sh signing running "No signing key uploaded — producing an unsigned release build"
+            bash .github/scripts/report.sh signing running "No production key uploaded — using a debug signature for sideload testing; later builds may require reinstalling"
             echo "SIGNED=false" >> $GITHUB_ENV
           fi
 
       - name: Gradle build
+        id: gradle_build
         run: |
           bash .github/scripts/report.sh building running "Gradle Build..."
           cd android
@@ -140,6 +215,15 @@ jobs:
           find android/app/build/outputs -name '*.apk' -exec cp {} out/ \; || true
           find android/app/build/outputs -name '*.aab' -exec cp {} out/ \; || true
           ls -la out
+          test -n "$(ls -A out)"
+
+      - name: Keep a copy on the workflow run
+        id: keep_a_copy_on_the_workflow_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: orinx-build-${{ github.event.inputs.build_id }}
+          path: out/*
+          if-no-files-found: error
 
       - name: Publish direct download
         id: upload
@@ -147,11 +231,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${{ github.event.inputs.build_id }}"
-          gh release create "$TAG" out/* --title "$TAG" --notes "Built by Orinx Studio"
           FILE=$(ls out | head -n 1)
-          echo "artifact-url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE" >> "$GITHUB_OUTPUT"
+          if gh release create "$TAG" out/* --title "$TAG" --notes "Built by Orinx Studio"; then
+            echo "artifact-url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE" >> "$GITHUB_OUTPUT"
+          else
+            # Releases can be refused by repository rules; the copy on the run still downloads.
+            bash .github/scripts/report.sh uploading running "Release could not be created — the app is attached to the workflow run instead"
+            echo "artifact-url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Report success
+        id: report_success
         if: success()
         run: |
           bash .github/scripts/report.sh completed completed \
@@ -159,11 +249,16 @@ jobs:
             "${{ steps.upload.outputs.artifact-url }}"
 
       - name: Report failure
+        id: report_failure
         if: failure()
+        env:
+          STEP_RESULTS: ${{ toJSON(steps) }}
         run: |
-          bash .github/scripts/report.sh failed failed "Build failed — open the workflow logs for the Gradle output"
+          FAILED_STEP=$(node -e 'const steps = JSON.parse(process.env.STEP_RESULTS); const failed = Object.entries(steps).filter(([, step]) => step.outcome === "failure").map(([id]) => id.replaceAll("_", " ")); process.stdout.write(failed.join(", ") || "workflow setup");')
+          bash .github/scripts/report.sh failed failed "Build failed at: $FAILED_STEP. Open the workflow logs for the exact error."
 
       - name: Clean up temporary files
+        id: clean_up_temporary_files
         if: always()
         run: |
           rm -f android/upload-keystore.jks android/gradle.properties.bak || true

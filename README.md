@@ -14,8 +14,9 @@ build it here in Studio, or on any machine with Android Studio installed.
 
 ```bash
 npm install
-npx capacitor-assets generate --android --ios
 npx cap add android
+npx capacitor-assets generate --android
+cp -R native-overrides/android/. android/
 npx cap sync android
 cd android && ./gradlew assembleRelease   # APK
 cd android && ./gradlew bundleRelease     # AAB (Play Store)
@@ -27,14 +28,16 @@ Put your keystore at `android/upload-keystore.jks` and add to
 `android/gradle.properties`:
 
 ```properties
-ETERNITY_KEYSTORE_FILE=upload-keystore.jks
+ETERNITY_KEYSTORE_FILE=../upload-keystore.jks
 ETERNITY_KEYSTORE_PASSWORD=...
 ETERNITY_KEY_ALIAS=upload
 ETERNITY_KEY_PASSWORD=...
 ```
 
-Without these the release build is unsigned — installable for testing, but the
-Play Store will reject it.
+Without these the build uses a debug signature for sideload testing, not Play
+Store distribution. Fresh CI runners may generate different debug keys: uninstall
+the previous test app before installing a new build (this deletes its app data).
+Use your own stable keystore to preserve updates and prepare store releases.
 
 ## Push notifications
 
